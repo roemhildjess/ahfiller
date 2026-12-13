@@ -78,7 +78,7 @@ public class AhFillClient implements ClientModInitializer {
 		}
 		try {
 			ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
-				if (disabled || overlay || sending) return;
+				if (disabled || sending) return;
 				try {
 					filler.onMessage(message.getString());
 				} catch (Throwable t) {

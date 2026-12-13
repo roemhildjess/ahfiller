@@ -64,6 +64,11 @@ public final class AhFillCommands {
 			return 1;
 		})));
 
+		root.then(lit("testsell").executes(safe("testsell", c -> {
+			f.testSell();
+			return 1;
+		})));
+
 		// Preis
 		root.then(lit("price").then(ClientCommandManager.argument("preis", StringArgumentType.greedyString())
 			.executes(safe("price", c -> {
@@ -253,7 +258,7 @@ public final class AhFillCommands {
 		msg(c, "Bestätigungsfenster: " + f.confirmText() + (f.getInfo().isEmpty() ? "" : " | " + f.getInfo()));
 		msg(c, "Pausen: Aktion " + cfg.stepDelayTicks + " Ticks, /ah sell " + (cfg.commandDelayTicks * 50)
 			+ " ms, Zufall +" + cfg.jitterPercent + " %");
-		msg(c, "Befehle: gui, toggle, sync, calibrate, checksettings, confirm, usesync, youritemsslot,");
+		msg(c, "Befehle: gui, toggle, testsell, sync, calibrate, checksettings, confirm, usesync, youritemsslot,");
 		msg(c, "price, item [id], mode <einzeln|stack>, max, delay <ms>, stepdelay <Ticks>, jitter, penalty,");
 		msg(c, "probe, count, confirmslot, pattern <sold|full|throttle>, debug, donutonly");
 		return 1;

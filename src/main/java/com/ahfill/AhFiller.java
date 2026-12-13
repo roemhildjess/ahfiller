@@ -7,6 +7,7 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
@@ -68,6 +69,7 @@ public final class AhFiller {
 	private Boolean confirmExpected;
 	private String info = "";
 	private String lastMsg = "";
+	private String lastCommand = "";
 
 	private Pattern sold, full, throttle;
 
@@ -128,6 +130,26 @@ public final class AhFiller {
 
 	private void queueTask(Task t) {
 		if (task != t && !taskQueue.contains(t)) taskQueue.add(t);
+	}
+
+	/**
+	 * Schickt einen Befehl direkt an den Server. Der normale Weg (sendCommand) kann von Client-Befehlen
+	 * anderer Mods mit gleichem Namen (z. B. "ah") abgefangen werden - dann käme beim Server nie etwas an.
+	 */
+	private void sendServerCommand(Minecraft mc, String command) {
+		if (mc.getConnection() == null) return;
+		lastCommand = "/" + command;
+		mc.getConnection().send(new ServerboundChatCommandPacket(command));
+		if (cfg.debug) say("Gesendet: " + lastCommand);
+	}
+
+	/** Testet den Verkaufsbefehl mit dem Item in der Hand (ohne Bot). */
+	public void testSell() {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc.player == null || mc.getConnection() == null) return;
+		lastMsg = "";
+		sendServerCommand(mc, "ah sell " + cfg.price);
+		say("Test gesendet: " + lastCommand + " (das Item in deiner Hand wird eingestellt). Antwort siehe Chat.");
 	}
 
 	/** Notbremse nach einem internen Fehler: alles anhalten und aufräumen. */
@@ -212,6 +234,8 @@ public final class AhFiller {
 			task = taskQueue.poll();
 			taskStep = 0;
 			taskTicks = 0;
+			say(task == Task.SETTINGS ? "Lese die DonutSMP-Einstellungen (/settings) ..."
+				: task == Task.CALIBRATE ? "Kalibriere das AH-Menü ..." : "Zähle die Auktionen im AH-Menü ...");
 		}
 		if (task != Task.NONE) {
 			taskTicks++;
@@ -232,7 +256,7 @@ public final class AhFiller {
 
 	private void settingsTick(Minecraft mc, LocalPlayer p) {
 		if (taskStep == 0) {
-			mc.getConnection().sendCommand("settings");
+			sendServerCommand(mc, "settings");
 			taskStep = 1;
 			taskTicks = 0;
 			return;
@@ -301,7 +325,7 @@ public final class AhFiller {
 
 	private void syncTick(Minecraft mc, LocalPlayer p) {
 		if (taskStep == 0) {
-			mc.getConnection().sendCommand("ah");
+			sendServerCommand(mc, "ah");
 			taskStep = 1;
 			taskTicks = 0;
 			return;
@@ -471,7 +495,7 @@ public final class AhFiller {
 			return;
 		}
 		lastMsg = "";
-		mc.getConnection().sendCommand("ah sell " + cfg.price);
+		sendServerCommand(mc, "ah sell " + cfg.price);
 		phase = Phase.WAIT_SELL;
 		phaseTicks = 0;
 		confirmClicked = false;
@@ -532,7 +556,8 @@ public final class AhFiller {
 		phase = Phase.IDLE;
 		idleTicks = 0;
 		say("Verkauf fehlgeschlagen: " + why
-			+ (lastMsg.isEmpty() ? "" : " | letzte Servernachricht: " + lastMsg)
+			+ " | Befehl: " + (lastCommand.isEmpty() ? "-" : lastCommand)
+			+ (lastMsg.isEmpty() ? " | der Server hat nicht geantwortet" : " | letzte Servernachricht: " + lastMsg)
 			+ " (" + failures + "/3)");
 		if (failures >= 3) {
 			stop("3 Fehlversuche in Folge, der Bot ist ausgeschaltet. Aktiviere im Menü (K) unter „Muster“ die Debug-Nachrichten.");
