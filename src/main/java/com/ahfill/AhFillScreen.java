@@ -57,7 +57,7 @@ public class AhFillScreen extends Screen {
 		}
 
 		@Override
-		public void renderWidget(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
+		public void renderContents(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
 			Font font = Minecraft.getInstance().font;
 			int x = getX(), y = getY(), w = getWidth(), h = getHeight();
 			boolean hover = this.active && isHovered();
