@@ -10,22 +10,29 @@ import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.world.item.ItemStack;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import java.util.regex.Pattern;
 
 /**
- * Einstellungsmenü (Taste K oder /ahfill gui) im flachen, modernen Stil.
+ * Einstellungsmenü (Taste K oder /ahfill gui) im flachen, modernen Stil mit sechs Reitern.
  * Das Menü zeichnet sich komplett selbst (ohne Vanilla-Hintergrund/Blur), damit es dabei
  * keinen "Can only blur once per frame"-Absturz geben kann.
  */
 public class AhFillScreen extends Screen {
-	private static final int W = 430;
-	private static final int H = 246;
+	private static final int W = 440;
+	private static final int H = 262;
 	private static final int ROW = 26;
-	private static final int SIDE = 104;
+	private static final int SIDE = 108;
+	private static final int PAGES = 6;
+	private static final int TAB_H = 22;
+	private static final int TAB_STEP = 24;
 
 	private static final int ACCENT = 0xFFFFC94D;
 	private static final int PANEL = 0xFF14141C;
@@ -109,34 +116,31 @@ public class AhFillScreen extends Screen {
 	private final List<List<AbstractWidget>> pages = new ArrayList<>();
 	private final List<Input> inputs = new ArrayList<>();
 	private final List<AbstractWidget> chrome = new ArrayList<>();
-	private final FlatButton[] nav = new FlatButton[4];
+	private final List<Runnable> appliers = new ArrayList<>();
+	private final FlatButton[] nav = new FlatButton[PAGES];
+	private final String[][] labels = new String[PAGES][6];
+	private final String[] hints = new String[PAGES];
 	private int page = 0;
 	private int x0, y0, contentX, contentW, cx, cw;
 
-	private EditBox price, max, sellMs, stepTicks, jitter, penalty, probe, confirmSlot, freeItem, sold, full, throttle;
-	private FlatButton modeBtn, confirmModeBtn, syncBtn, debugBtn, donutBtn;
-
-	private boolean stack, debug, donutOnly, useSync;
-	private String confirmMode;
+	private EditBox price, sold, full, throttle;
 	private String itemId;
 	private String status = "";
 	private int statusColor = COL_BAD;
+	private boolean closing;
 
 	public AhFillScreen(AhFiller filler, AhFillConfig cfg) {
 		super(Component.literal("AH Auto-Fill"));
 		this.filler = filler;
 		this.cfg = cfg;
-		this.stack = cfg.stackMode;
-		this.debug = cfg.debug;
-		this.donutOnly = cfg.onlyOnDonutSmp;
-		this.useSync = cfg.useAhSync;
-		this.confirmMode = cfg.confirmMode == null ? "auto" : cfg.confirmMode;
 		this.itemId = cfg.itemId;
 	}
 
 	private int ry(int row) {
 		return y0 + 42 + row * ROW;
 	}
+
+	// ------------------------------------------------------------------ Aufbau
 
 	private <T extends AbstractWidget> T add(int p, T w) {
 		addWidget(w);
@@ -159,6 +163,43 @@ public class AhFillScreen extends Screen {
 		return b;
 	}
 
+	private void label(int p, int row, String text) {
+		labels[p][row] = text;
+	}
+
+	private EditBox numInput(int p, int row, String lbl, int value, int min, int max, IntConsumer set) {
+		label(p, row, lbl);
+		EditBox b = input(p, cx, ry(row), cw, String.valueOf(value), 6, null);
+		appliers.add(() -> set.accept(num(b, min, max, value)));
+		return b;
+	}
+
+	private EditBox strInput(int p, int row, String lbl, String value, int maxLen, String hint, Consumer<String> set) {
+		label(p, row, lbl);
+		EditBox b = input(p, cx, ry(row), cw, value, maxLen, hint);
+		appliers.add(() -> set.accept(b.getValue().trim()));
+		return b;
+	}
+
+	private FlatButton toggle(int p, int row, String lbl, boolean initial, Consumer<Boolean> set) {
+		label(p, row, lbl);
+		FlatButton t = btn(p, cx, ry(row), cw, "", Style.TOGGLE, b -> ((FlatButton) b).on = !((FlatButton) b).on);
+		t.on = initial;
+		appliers.add(() -> set.accept(t.on));
+		return t;
+	}
+
+	private FlatButton cycle(int p, int row, String lbl, String[] values, String[] names, String current, Consumer<String> set) {
+		label(p, row, lbl);
+		int[] idx = {Math.max(0, Arrays.asList(values).indexOf(current))};
+		FlatButton c = btn(p, cx, ry(row), cw, names[idx[0]], Style.DEFAULT, b -> {
+			idx[0] = (idx[0] + 1) % values.length;
+			b.setMessage(Component.literal(names[idx[0]]));
+		});
+		appliers.add(() -> set.accept(values[idx[0]]));
+		return c;
+	}
+
 	@Override
 	protected void init() {
 		try {
@@ -174,25 +215,30 @@ public class AhFillScreen extends Screen {
 		y0 = Math.max(2, (this.height - H) / 2);
 		contentX = x0 + SIDE + 14;
 		contentW = W - SIDE - 28;
-		cx = contentX + 146;
-		cw = contentW - 146;
+		cx = contentX + 150;
+		cw = contentW - 150;
 
 		pages.clear();
 		inputs.clear();
 		chrome.clear();
-		for (int i = 0; i < 4; i++) pages.add(new ArrayList<>());
+		appliers.clear();
+		for (int i = 0; i < PAGES; i++) {
+			pages.add(new ArrayList<>());
+			Arrays.fill(labels[i], null);
+			hints[i] = null;
+		}
 
 		// Seitenleiste
-		String[] names = {"Allgemein", "Tempo", "Server", "Muster"};
-		for (int i = 0; i < 4; i++) {
+		String[] names = {"Allgemein", "Tempo", "Nachlegen", "Server", "Kompatibel", "Muster"};
+		for (int i = 0; i < PAGES; i++) {
 			final int idx = i;
-			nav[i] = new FlatButton(x0 + 8, y0 + 44 + i * 28, SIDE - 16, 24, Component.literal(names[i]), Style.NAV,
+			nav[i] = new FlatButton(x0 + 6, y0 + 40 + i * TAB_STEP, SIDE - 12, TAB_H, Component.literal(names[i]), Style.NAV,
 				b -> showPage(idx));
 			addWidget(nav[i]);
 			chrome.add(nav[i]);
 		}
 
-		// ---- Allgemein
+		// ---- 0: Allgemein
 		btn(0, cx, ry(0), cw, "Aus Hand übernehmen", Style.DEFAULT, b -> {
 			Minecraft mc = Minecraft.getInstance();
 			ItemStack hand = mc.player == null ? ItemStack.EMPTY : mc.player.getMainHandItem();
@@ -203,76 +249,89 @@ public class AhFillScreen extends Screen {
 			itemId = BuiltInRegistries.ITEM.getKey(hand.getItem()).toString();
 			setStatus("Item übernommen. Es gilt für alle Items dieses Typs.", true);
 		});
-		price = input(0, cx, ry(1), cw, cfg.price, 24, "z. B. 5000, 2.5k, 1m");
-		modeBtn = btn(0, cx, ry(2), cw, modeText(), Style.DEFAULT, b -> {
-			stack = !stack;
-			b.setMessage(Component.literal(modeText()));
-		});
-		max = input(0, cx, ry(3), cw, String.valueOf(cfg.maxListings), 3, null);
-		btn(0, cx, ry(4), (cw - 4) / 2, "AH zählen", Style.DEFAULT, b -> {
-			if (!apply()) return;
-			filler.requestSync();
-			onClose();
-		});
-		btn(0, cx + (cw - 4) / 2 + 4, ry(4), (cw - 4) / 2, "Zähler auf 0", Style.DEFAULT, b -> {
-			filler.setListed(0);
-			setStatus("Zähler auf 0 gesetzt.", true);
-		});
+		price = strInput(0, 1, "Preis (/ah sell)", cfg.price, 24, "z. B. 5000, 2.5k, 1m", v -> cfg.price = v);
+		toggle(0, 2, "Ganzer Stack", cfg.stackMode, v -> cfg.stackMode = v);
+		numInput(0, 3, "Menge pro Auktion", cfg.amount, 1, 64, v -> cfg.amount = v);
+		numInput(0, 4, "Max. Auktionen", cfg.maxListings, 1, 100, v -> cfg.maxListings = v);
+		numInput(0, 5, "Hotbar-Slot (1 bis 9)", cfg.hotbarSlot, 1, 9, v -> cfg.hotbarSlot = v);
+		hints[0] = "Die Menge gilt nur, wenn „Ganzer Stack“ aus ist.";
 
-		// ---- Tempo
-		sellMs = input(1, cx, ry(0), cw, String.valueOf(cfg.commandDelayTicks * 50), 6, null);
-		stepTicks = input(1, cx, ry(1), cw, String.valueOf(cfg.stepDelayTicks), 3, null);
-		jitter = input(1, cx, ry(2), cw, String.valueOf(cfg.jitterPercent), 3, null);
-		penalty = input(1, cx, ry(3), cw, String.valueOf(cfg.penaltyTicks), 4, null);
-		probe = input(1, cx, ry(4), cw, String.valueOf(cfg.probeSeconds), 4, null);
+		// ---- 1: Tempo
+		numInput(1, 0, "Abstand /ah sell (ms)", cfg.commandDelayTicks * 50, 1000, 120000, v -> cfg.commandDelayTicks = Math.max(20, v / 50));
+		numInput(1, 1, "Klick-Pause (Ticks)", cfg.stepDelayTicks, 2, 60, v -> cfg.stepDelayTicks = v);
+		numInput(1, 2, "Zufall (%)", cfg.jitterPercent, 0, 300, v -> cfg.jitterPercent = v);
+		numInput(1, 3, "Pause nach Warnung (T)", cfg.penaltyTicks, 20, 2400, v -> cfg.penaltyTicks = v);
+		numInput(1, 4, "Warten auf Verkauf (T)", cfg.sellTimeoutTicks, 20, 400, v -> cfg.sellTimeoutTicks = v);
+		numInput(1, 5, "Nachzählen alle (s)", cfg.probeSeconds, 0, 3600, v -> cfg.probeSeconds = v);
+		hints[1] = "20 Ticks = 1 Sekunde. Der Zufall wird auf jede Pause addiert.";
 
-		// ---- Server
-		btn(2, contentX, ry(0), contentW, "DonutSMP-Einstellungen prüfen (/settings)", Style.DEFAULT, b -> {
+		// ---- 2: Nachlegen
+		cycle(2, 0, "Nachlege-Modus",
+			new String[] {"auto", "sync", "test", "meldung"},
+			new String[] {"Automatisch", "AH-Menü zählen", "Verkaufstest", "Nur Meldung"},
+			cfg.refillMode == null ? "auto" : cfg.refillMode, v -> cfg.refillMode = v);
+		toggle(2, 1, "Beim Start AH zählen", cfg.syncOnStart, v -> cfg.syncOnStart = v);
+		toggle(2, 2, "Beim Start /settings", cfg.checkSettingsOnStart, v -> cfg.checkSettingsOnStart = v);
+		toggle(2, 3, "Stopp ohne Items", cfg.stopWhenEmpty, v -> cfg.stopWhenEmpty = v);
+		numInput(2, 4, "Max. Fehlversuche (0=aus)", cfg.maxFailures, 0, 20, v -> cfg.maxFailures = v);
+		toggle(2, 5, "Status in Actionbar", cfg.showActionBar, v -> cfg.showActionBar = v);
+		hints[2] = "„Nur Meldung“ legt nur nach, wenn der Server einen Verkauf meldet.";
+
+		// ---- 3: Server
+		btn(3, contentX, ry(0), contentW, "DonutSMP-Einstellungen prüfen (/settings)", Style.DEFAULT, b -> {
 			if (!apply()) return;
 			filler.requestSettingsCheck();
 			onClose();
 		});
-		confirmModeBtn = btn(2, cx, ry(1), cw, confirmText(), Style.DEFAULT, b -> {
-			confirmMode = switch (confirmMode) {
-				case "auto" -> "ein";
-				case "ein" -> "aus";
-				default -> "auto";
-			};
-			b.setMessage(Component.literal(confirmText()));
+		cycle(3, 1, "Bestätigungsfenster",
+			new String[] {"auto", "ein", "aus"},
+			new String[] {"Automatisch", "Immer erwartet", "Nie erwartet"},
+			cfg.confirmMode == null ? "auto" : cfg.confirmMode, v -> cfg.confirmMode = v);
+		numInput(3, 2, "Ja-Button (Slot, -1 = auto)", cfg.confirmSlot, -1, 53, v -> cfg.confirmSlot = v);
+		toggle(3, 3, "AH-Menü zum Zählen", cfg.useAhSync, v -> cfg.useAhSync = v);
+		strInput(3, 4, "Item für freien Platz", cfg.freeSlotItem, 64, "minecraft:gray_stained_glass_pane", v -> {
+			if (!v.isEmpty()) cfg.freeSlotItem = v;
 		});
-		confirmSlot = input(2, cx, ry(2), cw, String.valueOf(cfg.confirmSlot), 3, "-1 = automatisch");
-		syncBtn = btn(2, cx, ry(3), cw, "", Style.TOGGLE, b -> {
-			useSync = !useSync;
-			syncBtn.on = useSync;
-		});
-		syncBtn.on = useSync;
-		freeItem = input(2, cx, ry(4), cw, cfg.freeSlotItem, 64, "minecraft:gray_stained_glass_pane");
-		btn(2, contentX, ry(5), contentW, "AH kalibrieren (alle Auktionen müssen leer sein)", Style.DEFAULT, b -> {
+		btn(3, contentX, ry(5), contentW, "AH kalibrieren (alle Auktionen müssen leer sein)", Style.DEFAULT, b -> {
 			if (!apply()) return;
 			filler.requestCalibrate();
 			onClose();
 		});
 
-		// ---- Muster
-		debugBtn = btn(3, cx, ry(0), cw, "", Style.TOGGLE, b -> {
-			debug = !debug;
-			debugBtn.on = debug;
+		// ---- 4: Kompatibel
+		toggle(4, 0, "Inventar schließen", cfg.closeInventoryAfterFill, v -> cfg.closeInventoryAfterFill = v);
+		toggle(4, 1, "Arm schwingen vor Verkauf", cfg.swingBeforeSell, v -> cfg.swingBeforeSell = v);
+		toggle(4, 2, "Nur auf DonutSMP", cfg.onlyOnDonutSmp, v -> cfg.onlyOnDonutSmp = v);
+		toggle(4, 3, "Debug-Nachrichten", cfg.debug, v -> cfg.debug = v);
+		btn(4, contentX, ry(4), contentW, "Test: Item in den Slot legen (ohne Verkauf)", Style.DEFAULT, b -> {
+			if (!apply()) return;
+			filler.prepare();
+			onClose();
 		});
-		debugBtn.on = debug;
-		donutBtn = btn(3, cx, ry(1), cw, "", Style.TOGGLE, b -> {
-			donutOnly = !donutOnly;
-			donutBtn.on = donutOnly;
+		btn(4, contentX, ry(5), contentW, "Test: /ah sell mit dem Item in der Hand", Style.DEFAULT, b -> {
+			if (!apply()) return;
+			filler.testSell();
+			onClose();
 		});
-		donutBtn.on = donutOnly;
-		sold = input(3, contentX + 78, ry(2), contentW - 78, cfg.soldPattern, 256, null);
-		full = input(3, contentX + 78, ry(3), contentW - 78, cfg.fullPattern, 256, null);
-		throttle = input(3, contentX + 78, ry(4), contentW - 78, cfg.throttlePattern, 256, null);
-		btn(3, contentX, ry(5), contentW, "Standardmuster einsetzen", Style.DEFAULT, b -> {
+		hints[4] = "Klappt das Verkaufen erst nach einem Rejoin: beide ersten Optionen AN lassen.";
+
+		// ---- 5: Muster
+		label(5, 0, "Verkauft");
+		sold = input(5, contentX + 80, ry(0), contentW - 80, cfg.soldPattern, 256, null);
+		appliers.add(() -> cfg.soldPattern = sold.getValue());
+		label(5, 1, "Voll");
+		full = input(5, contentX + 80, ry(1), contentW - 80, cfg.fullPattern, 256, null);
+		appliers.add(() -> cfg.fullPattern = full.getValue());
+		label(5, 2, "Zu schnell");
+		throttle = input(5, contentX + 80, ry(2), contentW - 80, cfg.throttlePattern, 256, null);
+		appliers.add(() -> cfg.throttlePattern = throttle.getValue());
+		btn(5, contentX, ry(3), contentW, "Standardmuster einsetzen", Style.DEFAULT, b -> {
 			sold.setValue(AhFillConfig.DEF_SOLD);
 			full.setValue(AhFillConfig.DEF_FULL);
 			throttle.setValue(AhFillConfig.DEF_THROTTLE);
 			setStatus("Standardmuster eingesetzt. Zum Übernehmen noch speichern.", true);
 		});
+		hints[5] = "Mit Debug (Reiter Kompatibel) siehst du die Servernachrichten und passt die Muster an.";
 
 		// ---- Fuß (immer sichtbar)
 		int fy = y0 + H - 32;
@@ -311,18 +370,6 @@ public class AhFillScreen extends Screen {
 		}
 	}
 
-	private String modeText() {
-		return "Modus: " + (stack ? "ganzer Stack" : "einzeln");
-	}
-
-	private String confirmText() {
-		return "Bestätigung: " + switch (confirmMode) {
-			case "ein" -> "immer";
-			case "aus" -> "nie";
-			default -> "automatisch";
-		};
-	}
-
 	private void setStatus(String s, boolean ok) {
 		status = s;
 		statusColor = ok ? COL_OK : COL_BAD;
@@ -355,29 +402,12 @@ public class AhFillScreen extends Screen {
 			return false;
 		}
 		if (!validRegex(sold.getValue()) || !validRegex(full.getValue()) || !validRegex(throttle.getValue())) {
-			showPage(3);
+			showPage(5);
 			setStatus("Eines der Muster ist kein gültiger regulärer Ausdruck.", false);
 			return false;
 		}
-		cfg.price = pr;
+		for (Runnable r : appliers) r.run();
 		cfg.itemId = itemId;
-		cfg.stackMode = stack;
-		cfg.debug = debug;
-		cfg.onlyOnDonutSmp = donutOnly;
-		cfg.useAhSync = useSync;
-		cfg.confirmMode = confirmMode;
-		cfg.maxListings = num(max, 1, 100, cfg.maxListings);
-		cfg.commandDelayTicks = Math.max(20, num(sellMs, 1000, 120000, cfg.commandDelayTicks * 50) / 50);
-		cfg.stepDelayTicks = num(stepTicks, 2, 60, cfg.stepDelayTicks);
-		cfg.jitterPercent = num(jitter, 0, 300, cfg.jitterPercent);
-		cfg.penaltyTicks = num(penalty, 20, 2400, cfg.penaltyTicks);
-		cfg.probeSeconds = num(probe, 0, 3600, cfg.probeSeconds);
-		cfg.confirmSlot = num(confirmSlot, -1, 53, cfg.confirmSlot);
-		String fi = freeItem.getValue().trim();
-		if (!fi.isEmpty()) cfg.freeSlotItem = fi;
-		cfg.soldPattern = sold.getValue();
-		cfg.fullPattern = full.getValue();
-		cfg.throttlePattern = throttle.getValue();
 		cfg.save();
 		filler.recompile();
 		filler.setListed(filler.getListed());
@@ -385,12 +415,6 @@ public class AhFillScreen extends Screen {
 	}
 
 	// ------------------------------------------------------------------ Zeichnen
-
-	private void label(GuiGraphics g, String text, int row) {
-		g.drawString(this.font, this.font.plainSubstrByWidth(text, 140), contentX + 4, ry(row) + 6, COL_TEXT);
-	}
-
-	private boolean closing;
 
 	/** Schließt das Menü beim nächsten Tick (nie mitten im Zeichnen). */
 	private void closeSafely() {
@@ -417,6 +441,10 @@ public class AhFillScreen extends Screen {
 		}
 	}
 
+	private void rowLabel(GuiGraphics g, String text, int row) {
+		g.drawString(this.font, this.font.plainSubstrByWidth(text, 144), contentX + 4, ry(row) + 6, COL_TEXT);
+	}
+
 	private void draw(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
 		// Hintergrund abdunkeln (bewusst ohne Vanilla-Blur)
 		g.fill(0, 0, this.width, this.height, 0xB0090910);
@@ -428,16 +456,29 @@ public class AhFillScreen extends Screen {
 		g.fill(x0 + SIDE, y0, x0 + SIDE + 1, y0 + H, 0xFF22222E);
 
 		// Titel und Statusanzeige
-		g.drawString(this.font, Component.literal("AH Auto-Fill").withStyle(ChatFormatting.BOLD), x0 + 14, y0 + 14, ACCENT);
-		g.drawString(this.font, "Auktionshaus", x0 + 14, y0 + 26, COL_DIM);
+		g.drawString(this.font, Component.literal("AH Auto-Fill").withStyle(ChatFormatting.BOLD), x0 + 12, y0 + 12, ACCENT);
+		g.drawString(this.font, "Auktionshaus", x0 + 12, y0 + 24, COL_DIM);
 		boolean on = filler.isEnabled();
 		String st = on ? "Läuft" : "Aus";
 		int tx = x0 + W - 14 - this.font.width(st);
 		g.fill(tx - 12, y0 + 12, tx - 6, y0 + 18, on ? COL_OK : COL_BAD);
 		g.drawString(this.font, st, tx, y0 + 11, on ? COL_OK : COL_DIM);
-		g.drawString(this.font, "Auktionen " + filler.getListed() + "/" + cfg.maxListings,
-			x0 + W - 14 - this.font.width("Auktionen " + filler.getListed() + "/" + cfg.maxListings), y0 + 24, COL_DIM);
+		String cnt = "Auktionen " + filler.getListed() + "/" + cfg.maxListings;
+		g.drawString(this.font, cnt, x0 + W - 14 - this.font.width(cnt), y0 + 24, COL_DIM);
 		g.fill(contentX - 4, y0 + 36, x0 + W - 10, y0 + 37, 0xFF22222E);
+
+		// Zustandskarte in der Seitenleiste
+		int sy = y0 + 40 + PAGES * TAB_STEP + 8;
+		g.fill(x0 + 8, sy - 4, x0 + SIDE - 8, sy - 3, 0xFF22222E);
+		g.drawString(this.font, "Belegt " + filler.getListed() + " von " + cfg.maxListings, x0 + 10, sy, COL_TEXT);
+		int bx = x0 + 10, bw = SIDE - 20, by = sy + 12;
+		g.fill(bx, by, bx + bw, by + 5, 0xFF0C0C12);
+		int fillW = cfg.maxListings <= 0 ? 0 : bw * Math.min(filler.getListed(), cfg.maxListings) / cfg.maxListings;
+		g.fill(bx, by, bx + fillW, by + 5, ACCENT);
+		List<FormattedCharSequence> lines = this.font.split(Component.literal(filler.statusText()), SIDE - 20);
+		for (int i = 0; i < Math.min(3, lines.size()); i++) {
+			g.drawString(this.font, lines.get(i), x0 + 10, by + 10 + i * 10, COL_DIM);
+		}
 
 		// Zeilenhintergründe
 		for (int r = 0; r < 6; r++) {
@@ -451,60 +492,32 @@ public class AhFillScreen extends Screen {
 			g.fill(in.x(), in.y() + 19, in.x() + in.w(), in.y() + 20, in.box().isFocused() ? ACCENT : 0xFF34344A);
 		}
 
-		// Beschriftungen je Seite
-		switch (page) {
-			case 0 -> {
+		// Beschriftungen der aktuellen Seite
+		for (int r = 0; r < 6; r++) {
+			String text = labels[page][r];
+			if (page == 0 && r == 0) {
 				String shortId = itemId.startsWith("minecraft:") ? itemId.substring(10) : itemId;
-				label(g, "Item: " + shortId, 0);
-				label(g, "Preis (/ah sell)", 1);
-				label(g, "Verkaufsart", 2);
-				label(g, "Max. Auktionen", 3);
-				label(g, "Zählen", 4);
-				// Statuskarte mit Fortschrittsbalken
-				int bx = contentX + 4, bw = contentW - 8, by = ry(5) + 12;
-				g.drawString(this.font, "Belegt: " + filler.getListed() + " von " + cfg.maxListings, bx, ry(5) + 1, COL_TEXT);
-				g.fill(bx, by, bx + bw, by + 6, 0xFF0C0C12);
-				int fillW = cfg.maxListings <= 0 ? 0 : bw * Math.min(filler.getListed(), cfg.maxListings) / cfg.maxListings;
-				g.fill(bx, by, bx + fillW, by + 6, ACCENT);
+				text = "Item: " + shortId;
 			}
-			case 1 -> {
-				label(g, "Abstand /ah sell (ms)", 0);
-				label(g, "Klick-Pause (Ticks)", 1);
-				label(g, "Zufall (%)", 2);
-				label(g, "Pause nach Warnung", 3);
-				label(g, "Zählen wenn voll (s)", 4);
-				g.drawString(this.font, "20 Ticks = 1 Sekunde. Der Zufall wird auf jede Pause addiert.",
-					contentX + 4, ry(5) + 6, COL_DIM);
-			}
-			case 2 -> {
-				label(g, "Bestätigungsfenster", 1);
-				label(g, "Ja-Button (Slot)", 2);
-				label(g, "Auktionen im AH zählen", 3);
-				label(g, "Item für freien Platz", 4);
-			}
-			case 3 -> {
-				label(g, "Debug-Nachrichten", 0);
-				label(g, "Nur auf DonutSMP", 1);
-				g.drawString(this.font, "Verkauft", contentX + 4, ry(2) + 6, COL_TEXT);
-				g.drawString(this.font, "Voll", contentX + 4, ry(3) + 6, COL_TEXT);
-				g.drawString(this.font, "Zu schnell", contentX + 4, ry(4) + 6, COL_TEXT);
-			}
-			default -> { }
+			if (text != null) rowLabel(g, text, r);
 		}
 
 		// Widgets zeichnen: Seitenleiste, aktuelle Seite, Fußzeile
 		for (AbstractWidget w : chrome) w.render(g, mouseX, mouseY, partialTick);
 		for (AbstractWidget w : pages.get(page)) w.render(g, mouseX, mouseY, partialTick);
 
-		// Trennlinie und Statuszeile
+		// Trennlinie, Hinweis und Statuszeile
 		g.fill(contentX - 4, y0 + H - 40, x0 + W - 10, y0 + H - 39, 0xFF22222E);
-		int ty = y0 + H - 54;
+		String hint = hints[page];
+		if (hint != null) {
+			g.drawString(this.font, this.font.plainSubstrByWidth(hint, contentW), contentX + 4, y0 + H - 66, COL_DIM);
+		}
 		String line;
 		int color;
 		if (!status.isEmpty()) {
 			line = status;
 			color = statusColor;
-		} else if (page == 2) {
+		} else if (page == 3) {
 			line = filler.confirmText() + (filler.getInfo().isEmpty() ? "" : " | " + filler.getInfo());
 			color = COL_DIM;
 		} else {
@@ -512,7 +525,7 @@ public class AhFillScreen extends Screen {
 			color = COL_DIM;
 		}
 		if (!line.isEmpty()) {
-			g.drawString(this.font, this.font.plainSubstrByWidth(line, contentW), contentX + 4, ty, color);
+			g.drawString(this.font, this.font.plainSubstrByWidth(line, contentW), contentX + 4, y0 + H - 53, color);
 		}
 	}
 

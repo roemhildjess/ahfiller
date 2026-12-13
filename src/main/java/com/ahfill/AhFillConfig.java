@@ -20,10 +20,14 @@ public final class AhFillConfig {
 
 	public int configVersion = 0;
 
-	/** Item-ID, die verkauft wird (bei Karten zaehlt jede Karte, egal welche Map-ID). */
+	/** Item-ID, die verkauft wird (bei Karten zählt jede Karte, egal welche Map-ID). */
 	public String itemId = "minecraft:filled_map";
-	/** false = immer 1 Stueck pro Auktion, true = ganzer Stack. */
+	/** true = ganzer Stack pro Auktion, false = "amount" Stück pro Auktion. */
 	public boolean stackMode = false;
+	/** Stückzahl pro Auktion, wenn stackMode aus ist (1 = einzeln). */
+	public int amount = 1;
+	/** Hotbar-Slot (1-9), in den der Bot das Item legt und von dem er verkauft. */
+	public int hotbarSlot = 1;
 	/** Preis, wie er hinter "/ah sell" steht (z.B. 5000, 2.5k, 1m). */
 	public String price = "1000";
 	/** Maximale Anzahl Auktionen (DonutSMP: 18). */
@@ -41,6 +45,21 @@ public final class AhFillConfig {
 	public int sellTimeoutTicks = 100;
 	/** Wenn "voll": alle X Sekunden im AH-Menue nachzaehlen (0 = aus). */
 	public int probeSeconds = 60;
+
+	/** Nachlege-Modus bei vollen Auktionen: "auto", "sync" (AH-Menü zählen), "test" (Verkauf probieren), "meldung" (nur bei Verkaufsmeldung). */
+	public String refillMode = "auto";
+	/** Beim Start die echten Auktionen im AH-Menü zählen. */
+	public boolean syncOnStart = true;
+	/** Bot ausschalten, wenn keine passenden Items mehr da sind (sonst warten). */
+	public boolean stopWhenEmpty = true;
+	/** Nach so vielen Fehlversuchen in Folge ausschalten (0 = nie). */
+	public int maxFailures = 3;
+	/** Status in der Actionbar anzeigen. */
+	public boolean showActionBar = true;
+	/** Nach dem Befüllen das Inventar "schließen" (wie beim echten Spieler). Behebt: erst nach Rejoin verkaufbar. */
+	public boolean closeInventoryAfterFill = true;
+	/** Vor /ah sell den Arm schwingen (wie ein Schlag in die Luft). */
+	public boolean swingBeforeSell = true;
 
 	/** Bestaetigungsfenster: "auto" (aus /settings erkennen), "ein" oder "aus". */
 	public String confirmMode = "auto";

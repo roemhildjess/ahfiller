@@ -14,6 +14,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.item.ItemStack;
 
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.regex.Pattern;
@@ -69,6 +70,25 @@ public final class AhFillCommands {
 			return 1;
 		})));
 
+		root.then(lit("prepare").executes(safe("prepare", c -> {
+			f.prepare();
+			return 1;
+		})));
+		root.then(intNode("slot", 1, 9, v -> cfg.hotbarSlot = v, "Hotbar-Slot"));
+		root.then(intNode("amount", 1, 64, v -> cfg.amount = v, "Menge pro Auktion"));
+		root.then(intNode("maxfails", 0, 20, v -> cfg.maxFailures = v, "Max. Fehlversuche in Folge (0 = nie ausschalten)"));
+		root.then(lit("refill")
+			.then(refillNode("auto", "automatisch (AH-Menü zählen, sonst Verkaufstest)"))
+			.then(refillNode("sync", "AH-Menü zählen"))
+			.then(refillNode("test", "Verkaufstest"))
+			.then(refillNode("meldung", "nur bei Verkaufsmeldung")));
+		root.then(toggleNode("closeinv", "Inventar nach dem Befüllen schließen", () -> cfg.closeInventoryAfterFill, v -> cfg.closeInventoryAfterFill = v));
+		root.then(toggleNode("swing", "Arm vor dem Verkauf schwingen", () -> cfg.swingBeforeSell, v -> cfg.swingBeforeSell = v));
+		root.then(toggleNode("stopwhenempty", "Ausschalten, wenn keine Items mehr da sind", () -> cfg.stopWhenEmpty, v -> cfg.stopWhenEmpty = v));
+		root.then(toggleNode("actionbar", "Status in der Actionbar", () -> cfg.showActionBar, v -> cfg.showActionBar = v));
+		root.then(toggleNode("syncstart", "Beim Start AH zählen", () -> cfg.syncOnStart, v -> cfg.syncOnStart = v));
+		root.then(toggleNode("settingsstart", "Beim Start /settings lesen", () -> cfg.checkSettingsOnStart, v -> cfg.checkSettingsOnStart = v));
+
 		// Preis
 		root.then(lit("price").then(ClientCommandManager.argument("preis", StringArgumentType.greedyString())
 			.executes(safe("price", c -> {
@@ -114,7 +134,7 @@ public final class AhFillCommands {
 			.then(lit("einzeln").executes(safe("mode", c -> {
 				cfg.stackMode = false;
 				cfg.save();
-				msg(c, "Modus: einzeln (1 Stück pro Auktion).");
+				msg(c, "Modus: einzeln (Menge pro Auktion: " + cfg.amount + ").");
 				return 1;
 			})))
 			.then(lit("stack").executes(safe("mode", c -> {
@@ -225,6 +245,26 @@ public final class AhFillCommands {
 			})));
 	}
 
+	private static LiteralArgumentBuilder<FabricClientCommandSource> toggleNode(
+		String name, String label, BooleanSupplier get, Consumer<Boolean> set) {
+		return lit(name).executes(safe(name, c -> {
+			boolean v = !get.getAsBoolean();
+			set.accept(v);
+			cfg.save();
+			msg(c, label + ": " + (v ? "AN" : "AUS"));
+			return 1;
+		}));
+	}
+
+	private static LiteralArgumentBuilder<FabricClientCommandSource> refillNode(String mode, String text) {
+		return lit(mode).executes(safe("refill", c -> {
+			cfg.refillMode = mode;
+			cfg.save();
+			msg(c, "Nachlege-Modus: " + text);
+			return 1;
+		}));
+	}
+
 	private static LiteralArgumentBuilder<FabricClientCommandSource> confirmNode(String mode, String text) {
 		return lit(mode).executes(safe("confirm", c -> {
 			cfg.confirmMode = mode;
@@ -254,10 +294,13 @@ public final class AhFillCommands {
 
 	private static int status(CommandContext<FabricClientCommandSource> c) {
 		msg(c, (f.isEnabled() ? "\u00a7aLÄUFT" : "\u00a7cAUS") + "\u00a7r  Auktionen: " + f.getListed() + "/" + cfg.maxListings);
-		msg(c, "Item: " + cfg.itemId + " | Modus: " + (cfg.stackMode ? "Stack" : "einzeln") + " | Preis: " + cfg.price);
+		msg(c, "Item: " + cfg.itemId + " | " + (cfg.stackMode ? "ganzer Stack" : cfg.amount + " Stück") + " pro Auktion | Preis: " + cfg.price
+			+ " | Hotbar-Slot " + cfg.hotbarSlot);
+		msg(c, "Status: " + f.statusText() + " | Nachlege-Modus: " + cfg.refillMode);
 		msg(c, "Bestätigungsfenster: " + f.confirmText() + (f.getInfo().isEmpty() ? "" : " | " + f.getInfo()));
 		msg(c, "Pausen: Aktion " + cfg.stepDelayTicks + " Ticks, /ah sell " + (cfg.commandDelayTicks * 50)
 			+ " ms, Zufall +" + cfg.jitterPercent + " %");
+		msg(c, "Weitere: prepare, slot, amount, refill, maxfails, closeinv, swing, stopwhenempty, actionbar, syncstart, settingsstart");
 		msg(c, "Befehle: gui, toggle, testsell, sync, calibrate, checksettings, confirm, usesync, youritemsslot,");
 		msg(c, "price, item [id], mode <einzeln|stack>, max, delay <ms>, stepdelay <Ticks>, jitter, penalty,");
 		msg(c, "probe, count, confirmslot, pattern <sold|full|throttle>, debug, donutonly");

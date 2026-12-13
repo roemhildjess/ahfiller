@@ -1,13 +1,15 @@
 package com.ahfill;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
+import net.minecraft.network.protocol.game.ServerboundContainerClosePacket;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
@@ -24,19 +26,20 @@ import java.util.regex.Pattern;
 
 /**
  * Ablauf des Bots (alles über Ticks, immer nur eine Aktion pro Wartezeit):
- *  - Beim Start: optional /settings lesen (Bestätigungsfenster an/aus) und im /ah-Menü unter
- *    "Your Items" die echten Auktionen zählen (graue Glasscheiben = freie Plätze).
- *  - Danach: Item in Hotbar-Slot 1 legen, "/ah sell <Preis>" senden, ggf. "Yes" klicken,
- *    Erfolg = Slot 1 ist leer. Das wiederholt sich, bis maxListings erreicht sind.
- *  - Ist alles voll, wird alle probeSeconds im AH-Menü nachgezählt; wird ein Platz frei, wird nachgelegt.
+ *  - Beim Start: optional /settings lesen und im /ah-Menü unter "Your Items" die echten Auktionen zählen.
+ *  - Danach: Item in den gewählten Hotbar-Slot legen, Inventar "schließen" (wie ein echter Spieler),
+ *    Slot auswählen, Arm schwingen, "/ah sell <Preis>" senden, ggf. "Yes" klicken.
+ *    Erfolg = der Hotbar-Slot ist danach leer. Das wiederholt sich, bis maxListings erreicht sind.
+ *  - Ist alles voll, wird je nach Nachlege-Modus nachgezählt/getestet oder auf die Verkaufsmeldung gewartet.
+ *  - Der Bot läuft auch weiter, wenn das Fenster den Fokus verliert (Pausenmenü), und hat einen
+ *    Wächter, der ihn nach einem Hänger selbst wieder in Gang setzt.
  */
 public final class AhFiller {
 	private enum Phase { IDLE, STEPS, WAIT_SELL }
 	private enum Task { NONE, SYNC, CALIBRATE, SETTINGS }
 
 	private static final Random RNG = new Random();
-	/** Container-Slot-ID von Hotbar-Slot 1 im Spieler-Inventar (36..44 = Hotbar). */
-	private static final int HOTBAR_0 = 36;
+	private static final int STUCK_LIMIT = 800; // Ticks (40 s) ohne Fortschritt
 	private static final Set<Item> CONFIRM_ITEMS = Set.of(
 		Items.LIME_STAINED_GLASS_PANE, Items.GREEN_STAINED_GLASS_PANE, Items.EMERALD_BLOCK,
 		Items.LIME_CONCRETE, Items.GREEN_CONCRETE, Items.LIME_WOOL, Items.GREEN_WOOL);
@@ -48,6 +51,8 @@ public final class AhFiller {
 	private final ArrayDeque<Task> taskQueue = new ArrayDeque<>();
 
 	private boolean enabled;
+	private boolean prepareOnly;
+	private boolean waitingForItems;
 	private Phase phase = Phase.IDLE;
 	private Task task = Task.NONE;
 	private int taskStep, taskTicks, taskContainerId, taskSig;
@@ -57,6 +62,7 @@ public final class AhFiller {
 	private int phaseTicks;
 	private int idleTicks;
 	private int statusTicks;
+	private int stuckTicks;
 	private int failures;
 	private boolean probing;
 	private boolean confirmClicked;
@@ -72,6 +78,7 @@ public final class AhFiller {
 	private String lastCommand = "";
 
 	private Pattern sold, full, throttle;
+	private boolean inMessage;
 
 	public AhFiller(AhFillConfig cfg) {
 		this.cfg = cfg;
@@ -88,6 +95,37 @@ public final class AhFiller {
 	public void setListed(int n) {
 		listed = Math.max(0, Math.min(n, cfg.maxListings));
 		idleTicks = 0;
+	}
+
+	/** Kurzer Text, was der Bot gerade tut (für Menü und Actionbar). */
+	public String statusText() {
+		if (task != Task.NONE) {
+			return switch (task) {
+				case SETTINGS -> "Lese /settings";
+				case CALIBRATE -> "Kalibriere AH";
+				default -> "Zähle im AH-Menü";
+			};
+		}
+		if (!enabled && !prepareOnly) return "Aus";
+		Minecraft mc = Minecraft.getInstance();
+		if (phase != Phase.WAIT_SELL && !canAct(mc)) return "Pausiert (Menü offen)";
+		return switch (phase) {
+			case STEPS -> "Lege Item in Slot " + (hotbarIndex() + 1);
+			case WAIT_SELL -> "Warte auf den Server";
+			default -> idleText();
+		};
+	}
+
+	private String idleText() {
+		if (waitingForItems) return "Warte auf Items im Inventar";
+		if (listed >= cfg.maxListings) {
+			String mode = refillMode();
+			if (mode.equals("meldung")) return "Alle belegt, warte auf Verkaufsmeldung";
+			if (cfg.probeSeconds <= 0) return "Alle belegt";
+			int left = Math.max(0, (cfg.probeSeconds * 20 - idleTicks) / 20);
+			return "Alle belegt, prüfe in " + left + " s";
+		}
+		return "Bereit, lege nach";
 	}
 
 	/** Beschreibt, ob ein Bestätigungsfenster erwartet wird. */
@@ -112,6 +150,24 @@ public final class AhFiller {
 		}
 	}
 
+	private int hotbarIndex() {
+		return Math.max(0, Math.min(8, cfg.hotbarSlot - 1));
+	}
+
+	/** Container-Slot-ID des Ziel-Slots im Spieler-Inventar (36..44 = Hotbar). */
+	private int targetSlotId() {
+		return 36 + hotbarIndex();
+	}
+
+	private String refillMode() {
+		return cfg.refillMode == null ? "auto" : cfg.refillMode;
+	}
+
+	/** Der Bot darf handeln, wenn kein Menü offen ist - oder nur das Pausenmenü (z. B. nach Alt-Tab). */
+	private static boolean canAct(Minecraft mc) {
+		return mc.screen == null || mc.screen instanceof PauseScreen;
+	}
+
 	// ------------------------------------------------------------------ Aufgaben (Menü lesen)
 
 	public void requestSync() {
@@ -132,14 +188,11 @@ public final class AhFiller {
 		if (task != t && !taskQueue.contains(t)) taskQueue.add(t);
 	}
 
-	/**
-	 * Schickt einen Befehl direkt an den Server. Der normale Weg (sendCommand) kann von Client-Befehlen
-	 * anderer Mods mit gleichem Namen (z. B. "ah") abgefangen werden - dann käme beim Server nie etwas an.
-	 */
+	/** Sendet einen Befehl genau so, als hättest du ihn selbst im Chat getippt. */
 	private void sendServerCommand(Minecraft mc, String command) {
 		if (mc.getConnection() == null) return;
 		lastCommand = "/" + command;
-		mc.getConnection().send(new ServerboundChatCommandPacket(command));
+		mc.getConnection().sendCommand(command);
 		if (cfg.debug) say("Gesendet: " + lastCommand);
 	}
 
@@ -152,9 +205,23 @@ public final class AhFiller {
 		say("Test gesendet: " + lastCommand + " (das Item in deiner Hand wird eingestellt). Antwort siehe Chat.");
 	}
 
+	/** Legt nur das Item in den Hotbar-Slot (ohne Verkauf), um das Befüllen zu testen. */
+	public void prepare() {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc.player == null) return;
+		if (phase != Phase.IDLE || task != Task.NONE) {
+			say("Der Bot ist gerade beschäftigt.");
+			return;
+		}
+		steps.clear();
+		prepareOnly = true;
+		if (!buildFill(mc, mc.player, false)) prepareOnly = false;
+	}
+
 	/** Notbremse nach einem internen Fehler: alles anhalten und aufräumen. */
 	public void panic() {
 		enabled = false;
+		prepareOnly = false;
 		steps.clear();
 		taskQueue.clear();
 		task = Task.NONE;
@@ -172,30 +239,33 @@ public final class AhFiller {
 		}
 		if (mc.player == null || mc.getConnection() == null) return;
 		if (cfg.onlyOnDonutSmp && !onDonutSmp(mc)) {
-			say("Nicht auf DonutSMP. (Im Menü unter „Muster“ kannst du die Prüfung abschalten.)");
+			say("Nicht auf DonutSMP. (Im Menü unter „Kompatibel“ kannst du die Prüfung abschalten.)");
 			return;
 		}
 		steps.clear();
 		phase = Phase.IDLE;
 		wait = 10;
 		idleTicks = 0;
+		stuckTicks = 0;
 		probing = false;
+		waitingForItems = false;
 		failures = 0;
 		statusTicks = 0;
 		enabled = true;
 		if (cfg.checkSettingsOnStart && "auto".equals(cfg.confirmMode) && confirmExpected == null) {
 			queueTask(Task.SETTINGS);
 		}
-		if (cfg.useAhSync && !syncBroken) {
+		if (cfg.useAhSync && cfg.syncOnStart && !syncBroken) {
 			queueTask(Task.SYNC);
 		}
-		say("AN: " + (cfg.stackMode ? "Stack" : "einzeln") + ", Item " + cfg.itemId
-			+ ", Preis " + cfg.price + ", Ziel " + cfg.maxListings + " Auktionen");
+		say("AN: " + (cfg.stackMode ? "ganzer Stack" : cfg.amount + " Stück") + ", Item " + cfg.itemId
+			+ ", Preis " + cfg.price + ", Ziel " + cfg.maxListings + " Auktionen, Hotbar-Slot " + (hotbarIndex() + 1));
 	}
 
 	public void stop(String reason) {
 		boolean was = enabled;
 		enabled = false;
+		prepareOnly = false;
 		steps.clear();
 		phase = Phase.IDLE;
 		probing = false;
@@ -215,17 +285,29 @@ public final class AhFiller {
 		if (enabled && cfg.onlyOnDonutSmp && !onDonutSmp(mc)) {
 			stop("Server gewechselt, der Bot ist ausgeschaltet.");
 		}
-		if (enabled && ++statusTicks >= 20) {
+		if (enabled && cfg.showActionBar && ++statusTicks >= 20) {
 			statusTicks = 0;
-			AhFillClient.chat("AH Auto-Fill: " + listed + "/" + cfg.maxListings, true);
+			AhFillClient.chat("AH Auto-Fill: " + listed + "/" + cfg.maxListings + " | " + statusText(), true);
 		}
+
+		// Wächter: wenn nichts mehr vorangeht, wird der Bot selbst wieder zurückgesetzt
+		boolean busy = phase != Phase.IDLE || task != Task.NONE || prepareOnly;
+		if (busy && (canAct(mc) || mc.screen instanceof AbstractContainerScreen<?>)) {
+			if (++stuckTicks > STUCK_LIMIT) {
+				unstick(mc);
+				return;
+			}
+		} else if (!busy) {
+			stuckTicks = 0;
+		}
+
 		if (wait > 0) {
 			wait--;
 			return;
 		}
 
 		// Menü-Aufgaben haben Vorrang
-		if (task == Task.NONE && !taskQueue.isEmpty() && mc.screen == null && phase == Phase.IDLE) {
+		if (task == Task.NONE && !taskQueue.isEmpty() && canAct(mc) && phase == Phase.IDLE) {
 			if (cfg.onlyOnDonutSmp && !onDonutSmp(mc)) {
 				taskQueue.clear();
 				say("Nicht auf DonutSMP. Aufgabe abgebrochen.");
@@ -234,6 +316,7 @@ public final class AhFiller {
 			task = taskQueue.poll();
 			taskStep = 0;
 			taskTicks = 0;
+			stuckTicks = 0;
 			say(task == Task.SETTINGS ? "Lese die DonutSMP-Einstellungen (/settings) ..."
 				: task == Task.CALIBRATE ? "Kalibriere das AH-Menü ..." : "Zähle die Auktionen im AH-Menü ...");
 		}
@@ -244,12 +327,24 @@ public final class AhFiller {
 			return;
 		}
 
-		if (!enabled) return;
+		if (!enabled && !prepareOnly) return;
 		switch (phase) {
-			case IDLE -> { if (mc.screen == null) idle(mc, p); }
-			case STEPS -> { if (mc.screen == null) runStep(); }
+			case IDLE -> { if (enabled && canAct(mc)) idle(mc, p); }
+			case STEPS -> { if (canAct(mc)) runStep(); }
 			case WAIT_SELL -> waitSell(mc, p);
 		}
+	}
+
+	private void unstick(Minecraft mc) {
+		stuckTicks = 0;
+		steps.clear();
+		phase = Phase.IDLE;
+		task = Task.NONE;
+		prepareOnly = false;
+		probing = false;
+		if (mc.player != null && mc.screen instanceof AbstractContainerScreen<?>) mc.player.closeContainer();
+		wait = jitter(cfg.penaltyTicks);
+		say("Der Bot hing fest und wurde zurückgesetzt. Er macht gleich weiter.");
 	}
 
 	// ------------------------------------------------------------------ Aufgabe: /settings lesen
@@ -290,7 +385,7 @@ public final class AhFiller {
 			}
 		}
 		if (found == null) {
-			dumpMenu(menu, "Keine Option für Auktions-Bestätigung gefunden. Das Menü enthält:");
+			dumpMenu(menu, "Keine Option für die Auktions-Bestätigung gefunden. Das Menü enthält:");
 			info = "Option nicht gefunden. Der Bot erkennt das Fenster selbst.";
 		} else if (state == null) {
 			info = "Option '" + found + "' gefunden, Zustand unklar. Der Bot erkennt das Fenster selbst.";
@@ -349,6 +444,7 @@ public final class AhFiller {
 			mc.gameMode.handleInventoryMouseClick(menu.containerId, idx, 0, ClickType.PICKUP, p);
 			taskStep = 2;
 			taskTicks = 0;
+			stuckTicks = 0;
 			return;
 		}
 
@@ -397,6 +493,7 @@ public final class AhFiller {
 	private void endTask(Minecraft mc) {
 		if (mc.player != null && mc.screen instanceof AbstractContainerScreen<?>) mc.player.closeContainer();
 		task = Task.NONE;
+		stuckTicks = 0;
 		wait = jitter(cfg.stepDelayTicks * 2);
 	}
 
@@ -428,61 +525,120 @@ public final class AhFiller {
 
 	private void idle(Minecraft mc, LocalPlayer p) {
 		if (listed >= cfg.maxListings) {
+			String mode = refillMode();
 			idleTicks++;
-			if (cfg.probeSeconds <= 0 || idleTicks < cfg.probeSeconds * 20) return;
+			if (cfg.probeSeconds <= 0 || mode.equals("meldung") || idleTicks < cfg.probeSeconds * 20) return;
 			idleTicks = 0;
-			if (cfg.useAhSync && !syncBroken) {
-				queueTask(Task.SYNC); // im AH-Menü nachzählen, ob Platz frei wurde
+			boolean canSync = cfg.useAhSync && !syncBroken;
+			if (mode.equals("sync") || (mode.equals("auto") && canSync)) {
+				if (canSync) queueTask(Task.SYNC); // im AH-Menü nachzählen, ob Platz frei wurde
 				return;
 			}
-			probing = true; // Notbehelf: einmal testen, ob wieder Platz ist
+			probing = true; // Verkaufstest: einmal probieren, ob wieder Platz ist
 		}
+		buildFill(mc, p, true);
+	}
+
+	/**
+	 * Plant die Schritte: Item in den Ziel-Slot legen (falls nötig), Inventar "schließen", Slot wählen,
+	 * Arm schwingen und - bei withSell - /ah sell senden. Gibt false zurück, wenn nichts zu tun ist.
+	 */
+	private boolean buildFill(Minecraft mc, LocalPlayer p, boolean withSell) {
 		Inventory inv = p.getInventory();
 		int cid = p.inventoryMenu.containerId;
-		ItemStack s0 = inv.getItem(0);
+		int hb = hotbarIndex();
+		int target = targetSlotId();
+		ItemStack cur = inv.getItem(hb);
+		boolean clicked = false;
 
-		if (!s0.isEmpty()) {
-			if (!matches(s0)) {
-				stop("Hotbar-Slot 1 enthält ein anderes Item. Bitte leeren. Der Bot ist ausgeschaltet.");
-				return;
+		if (!cur.isEmpty()) {
+			if (!matches(cur)) {
+				stop("Hotbar-Slot " + (hb + 1) + " enthält ein anderes Item. Bitte leeren. Der Bot ist ausgeschaltet.");
+				return false;
 			}
-			if (!cfg.stackMode && s0.getCount() > 1) {
-				// Zu viele im Slot: zurueck ins Inventar schieben und neu beginnen
-				queueClick(cid, HOTBAR_0, 0, ClickType.QUICK_MOVE);
-				steps.add(() -> phase = Phase.IDLE);
+			if (tooMany(cur)) {
+				// Zu viele im Slot: zurück ins Inventar schieben und neu bewerten
+				queueClick(cid, target, 0, ClickType.QUICK_MOVE);
+				if (cfg.closeInventoryAfterFill) steps.add(this::closeInventoryPacket);
+				steps.add(() -> {
+					phase = Phase.IDLE;
+					if (!enabled) prepareOnly = false;
+				});
 				phase = Phase.STEPS;
-				return;
+				return true;
 			}
 		} else {
-			int src = findSource(inv);
+			int src = findSource(inv, hb);
 			if (src < 0) {
-				stop("Keine passenden Items mehr im Inventar. Der Bot ist ausgeschaltet.");
-				return;
+				noItems();
+				return false;
 			}
+			waitingForItems = false;
 			int sid = slotId(src);
 			if (cfg.stackMode) {
-				queueClick(cid, sid, 0, ClickType.SWAP); // Button 0 = Tausch mit Hotbar-Slot 1
+				queueClick(cid, sid, hb, ClickType.SWAP); // Button = Hotbar-Slot-Nummer: Tausch mit dem Ziel-Slot
 			} else {
-				queueClick(cid, sid, 0, ClickType.PICKUP);        // Stack aufnehmen
-				queueClick(cid, HOTBAR_0, 1, ClickType.PICKUP);   // Rechtsklick: genau 1 ablegen
-				queueClick(cid, sid, 0, ClickType.PICKUP);        // Rest zurueck
+				queueClick(cid, sid, 0, ClickType.PICKUP);                 // Stack aufnehmen
+				for (int i = 0; i < Math.max(1, cfg.amount); i++) {
+					queueClick(cid, target, 1, ClickType.PICKUP);          // Rechtsklick: genau 1 ablegen
+				}
+				queueClick(cid, sid, 0, ClickType.PICKUP);                 // Rest zurück
 			}
+			clicked = true;
 		}
-		if (inv.getSelectedSlot() != 0) {
+
+		// Wie ein echter Spieler: nach dem Verschieben das Inventar schließen
+		if (clicked && cfg.closeInventoryAfterFill) steps.add(this::closeInventoryPacket);
+
+		if (inv.getSelectedSlot() != hb) {
 			steps.add(() -> {
-				if (mc.player != null) mc.player.getInventory().setSelectedSlot(0);
+				Minecraft m = Minecraft.getInstance();
+				if (m.player != null) m.player.getInventory().setSelectedSlot(hb);
 			});
 		}
-		steps.add(() -> sendSell(mc));
+		if (withSell) {
+			if (cfg.swingBeforeSell) {
+				steps.add(() -> {
+					Minecraft m = Minecraft.getInstance();
+					if (m.player != null) m.player.swing(InteractionHand.MAIN_HAND);
+				});
+			}
+			steps.add(() -> sendSell(mc));
+		} else {
+			steps.add(() -> say("Das Item liegt in Hotbar-Slot " + (hb + 1) + ". Du kannst jetzt /ah sell selbst testen."));
+		}
 		phase = Phase.STEPS;
+		return true;
+	}
+
+	private void noItems() {
+		if (cfg.stopWhenEmpty) {
+			stop("Keine passenden Items mehr im Inventar. Der Bot ist ausgeschaltet.");
+		} else {
+			waitingForItems = true;
+			wait = 100; // in 5 Sekunden nochmal nachsehen
+		}
+	}
+
+	/** Teilt dem Server mit, dass das Spieler-Inventar zu ist (so, wie es der echte Client beim Schließen tut). */
+	private void closeInventoryPacket() {
+		Minecraft m = Minecraft.getInstance();
+		if (m.player == null || m.getConnection() == null) return;
+		m.getConnection().send(new ServerboundContainerClosePacket(m.player.inventoryMenu.containerId));
+	}
+
+	private boolean tooMany(ItemStack s) {
+		return !cfg.stackMode && s.getCount() > Math.max(1, cfg.amount);
 	}
 
 	private void runStep() {
 		Runnable r = steps.poll();
 		if (r == null) {
 			phase = Phase.IDLE;
+			prepareOnly = false;
 			return;
 		}
+		stuckTicks = 0;
 		r.run();
 		wait = jitter(cfg.stepDelayTicks);
 	}
@@ -490,14 +646,26 @@ public final class AhFiller {
 	private void sendSell(Minecraft mc) {
 		LocalPlayer p = mc.player;
 		if (p == null || mc.getConnection() == null) return;
-		if (!matches(p.getInventory().getItem(0))) {
-			fail("Hotbar-Slot 1 ist leer, das Item konnte nicht dorthin gelegt werden");
+		ItemStack st = p.getInventory().getItem(hotbarIndex());
+		if (!matches(st)) {
+			fail("Hotbar-Slot " + (hotbarIndex() + 1) + " ist leer, das Item konnte nicht dorthin gelegt werden");
+			return;
+		}
+		if (tooMany(st)) {
+			// Nie zu viele auf einmal verkaufen: zurücklegen und neu beginnen
+			say("Zu viele Items im Slot (" + st.getCount() + "), lege sie zurück.");
+			steps.clear();
+			queueClick(p.inventoryMenu.containerId, targetSlotId(), 0, ClickType.QUICK_MOVE);
+			if (cfg.closeInventoryAfterFill) steps.add(this::closeInventoryPacket);
+			steps.add(() -> phase = Phase.IDLE);
+			phase = Phase.STEPS;
 			return;
 		}
 		lastMsg = "";
 		sendServerCommand(mc, "ah sell " + cfg.price);
 		phase = Phase.WAIT_SELL;
 		phaseTicks = 0;
+		stuckTicks = 0;
 		confirmClicked = false;
 		menuDumped = false;
 	}
@@ -529,7 +697,7 @@ public final class AhFiller {
 			}
 			return;
 		}
-		if (p.getInventory().getItem(0).isEmpty()) {
+		if (p.getInventory().getItem(hotbarIndex()).isEmpty()) {
 			if (confirmExpected == null && !confirmClicked) confirmExpected = Boolean.FALSE; // ging ohne Fenster
 			success();
 		} else if (phaseTicks > timeout) {
@@ -540,7 +708,7 @@ public final class AhFiller {
 	private void success() {
 		failures = 0;
 		if (probing) {
-			listed = cfg.maxListings - 1; // es war Platz -> weiter fuellen, bis eine "voll"-Meldung kommt
+			listed = cfg.maxListings - 1; // es war Platz -> weiter füllen, bis eine "voll"-Meldung kommt
 		} else {
 			listed = Math.min(cfg.maxListings, listed + 1);
 		}
@@ -558,15 +726,15 @@ public final class AhFiller {
 		say("Verkauf fehlgeschlagen: " + why
 			+ " | Befehl: " + (lastCommand.isEmpty() ? "-" : lastCommand)
 			+ (lastMsg.isEmpty() ? " | der Server hat nicht geantwortet" : " | letzte Servernachricht: " + lastMsg)
-			+ " (" + failures + "/3)");
-		if (failures >= 3) {
-			stop("3 Fehlversuche in Folge, der Bot ist ausgeschaltet. Aktiviere im Menü (K) unter „Muster“ die Debug-Nachrichten.");
+			+ " (" + failures + (cfg.maxFailures > 0 ? "/" + cfg.maxFailures : "") + ")");
+		if (cfg.maxFailures > 0 && failures >= cfg.maxFailures) {
+			stop(cfg.maxFailures + " Fehlversuche in Folge, der Bot ist ausgeschaltet. Aktiviere im Menü (K) unter „Kompatibel“ die Debug-Nachrichten.");
 			return;
 		}
 		wait = jitter(cfg.penaltyTicks);
 	}
 
-	/** Server meldet ausdruecklich während unseres Verkaufs: keine weiteren Auktionen moeglich. */
+	/** Server meldet ausdrücklich während unseres Verkaufs: keine weiteren Auktionen möglich. */
 	private void markFull() {
 		Minecraft mc = Minecraft.getInstance();
 		if (mc.player != null && mc.screen instanceof AbstractContainerScreen<?>) mc.player.closeContainer();
@@ -579,8 +747,6 @@ public final class AhFiller {
 	}
 
 	// ------------------------------------------------------------------ Nachrichten
-
-	private boolean inMessage;
 
 	public void onMessage(String text) {
 		if (inMessage) return; // Schutz vor Endlosschleife (eigene Ausgaben lösen sonst wieder onMessage aus)
@@ -598,8 +764,8 @@ public final class AhFiller {
 		lastMsg = text.length() > 100 ? text.substring(0, 100) + "..." : text;
 		if (cfg.debug) say("msg: " + (text.length() > 160 ? text.substring(0, 160) + "..." : text));
 
-		// "zu schnell"/"voll" zählen nur, solange der Bot gerade selbst verkauft - sonst loesen
-		// zufaellige Chat-Nachrichten falsche Zustaende aus.
+		// "zu schnell"/"voll" zählen nur, solange der Bot gerade selbst verkauft - sonst lösen
+		// zufällige Chat-Nachrichten falsche Zustände aus.
 		if (phase != Phase.IDLE && throttle != null && throttle.matcher(text).find()) {
 			Minecraft mc = Minecraft.getInstance();
 			steps.clear();
@@ -615,6 +781,8 @@ public final class AhFiller {
 		} else if (enabled && sold != null && sold.matcher(text).find()) {
 			if (listed > 0) listed--;
 			idleTicks = 0;
+			// nach einem Verkauf nicht erst bis zum nächsten Zähl-Intervall warten
+			if (wait > 60) wait = 60;
 		}
 	}
 
@@ -635,9 +803,9 @@ public final class AhFiller {
 		return BuiltInRegistries.ITEM.getKey(s.getItem()).toString().equals(cfg.itemId);
 	}
 
-	private int findSource(Inventory inv) {
+	private int findSource(Inventory inv, int hb) {
 		for (int i = 9; i < 36; i++) if (matches(inv.getItem(i))) return i;
-		for (int i = 1; i < 9; i++) if (matches(inv.getItem(i))) return i;
+		for (int i = 0; i < 9; i++) if (i != hb && matches(inv.getItem(i))) return i;
 		return -1;
 	}
 
@@ -680,7 +848,7 @@ public final class AhFiller {
 			if (name.contains("confirm") || name.contains("bestät") || name.contains("accept")
 				|| name.startsWith("yes") || name.startsWith("ja ")) return i;
 		}
-		// 3. Durchgang: genau ein gruenes Item im Menü
+		// 3. Durchgang: genau ein grünes Item im Menü
 		int found = -1, count = 0;
 		for (int i = 0; i < n; i++) {
 			ItemStack st = menu.getSlot(i).getItem();
