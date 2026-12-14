@@ -7,14 +7,15 @@ import net.fabricmc.loader.api.FabricLoader;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Locale;
 
 /** Einstellungen, gespeichert in config/ahfill.json. Aenderungen im Menue (Taste K) oder per /ahfill ... */
 public final class AhFillConfig {
 	private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("ahfill.json");
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-	private static final int CURRENT_VERSION = 2;
+	private static final int CURRENT_VERSION = 3;
 
-	public static final String DEF_SOLD = "(?i)(bought your|purchased your|has been sold|was sold|wurde verkauft)";
+	public static final String DEF_SOLD = "(?i)(you earned .{0,40}(auction|listing|ah)|bought your|purchased your|has been sold|was sold|wurde verkauft)";
 	public static final String DEF_FULL = "(?i)((listing|auction)s? limit|max(imum)? (number of )?(listings|auctions)|too many (listings|auctions)|reached .{0,30}(listing|auction) limit)";
 	public static final String DEF_THROTTLE = "(?i)(slow down|too fast|you are on cooldown|wait .{0,20}before)";
 
@@ -81,9 +82,82 @@ public final class AhFillConfig {
 	public boolean onlyOnDonutSmp = true;
 	/** Zeigt alle Servernachrichten an, um die Muster unten einzustellen. */
 	public boolean debug = false;
+	/** AH weiter überwachen (Zähler bei Verkäufen senken), auch wenn der Bot AUS ist. Standard: an. */
+	public boolean monitorWhenOff = true;
+	/** Passende Items vom Boden aufheben und ins Inventar legen (nicht direkt in den Verkaufs-Slot). */
+	public boolean pickupGroundItems = true;
+	/** Max. Reichweite zum Aufheben von Boden-Items (Blöcke). */
+	public double pickupRange = 4.5;
 
 	/** Regex: Nachricht, wenn eine Auktion verkauft wurde. */
 	public String soldPattern = DEF_SOLD;
+
+	/**
+	 * Parst einen Geldbetrag aus einer Verkaufs-/Earned-Meldung, z. B. "You earned $40k from the auction!" -> 40000.
+	 * Unterstützt k/m/b-Suffixe, Kommas/Punkte als Tausendertrennzeichen oder Dezimalkomma, optional $ vor/nach der Zahl.
+	 * Gibt -1 zurück, wenn keine Zahl gefunden wird.
+	 */
+	public static double parseAmount(String text) {
+		if (text == null) return -1;
+		java.util.regex.Matcher m = AMOUNT.matcher(text);
+		if (!m.find()) return -1;
+		String num = m.group(1).trim();
+		// Dezimalkomma/-punkt erkennen: letztes Trennzeichen mit 1-2 Ziffern dahinter = Dezimalteil.
+		// z.B. "2,5" -> 2.5 ; "40.000" / "40,000" (3 Ziffern) -> Tausender -> 40000 ; "1.234,56" -> 1234.56
+		int lastDot = num.lastIndexOf('.');
+		int lastComma = num.lastIndexOf(',');
+		int lastSep = Math.max(lastDot, lastComma);
+		String intPart = num;
+		String fracPart = "";
+		if (lastSep > 0) {
+			String after = num.substring(lastSep + 1);
+			if (!after.isEmpty() && after.length() <= 2 && after.chars().allMatch(Character::isDigit)) {
+				intPart = num.substring(0, lastSep);
+				fracPart = after;
+			}
+		}
+		String digits = intPart.replaceAll("[^0-9]", "");
+		if (digits.isEmpty()) return -1;
+		try {
+			double v = Double.parseDouble(fracPart.isEmpty() ? digits : digits + "." + fracPart);
+			String suf = m.group(2);
+			if (suf != null && !suf.isEmpty()) {
+				switch (Character.toLowerCase(suf.charAt(0))) {
+					case 'k' -> v *= 1_000;
+					case 'm' -> v *= 1_000_000;
+					case 'b' -> v *= 1_000_000_000;
+					default -> { }
+				}
+			}
+			return v;
+		} catch (NumberFormatException e) {
+			return -1;
+		}
+	}
+
+	private static final java.util.regex.Pattern AMOUNT =
+		java.util.regex.Pattern.compile("\\$?\\s*(\\d{1,3}(?:[.,\\s]\\d{3})+(?:[.,]\\d+)?|\\d+(?:[.,]\\d+)?)\\s*([kKmMbB])?(?:\\s*(?:dollars?|money|coins?))?");
+
+	/** Parst cfg.price ("5000", "2.5k", "1m", "20k") in einen Zahlenwert. -1, wenn ungültig. */
+	public static double parsePrice(String s) {
+		if (s == null) return -1;
+		String t = s.trim().toLowerCase(Locale.ROOT).replace("$", "").replace(" ", "");
+		try {
+			double mult = 1;
+			if (t.endsWith("k")) { mult = 1_000; t = t.substring(0, t.length() - 1); }
+			else if (t.endsWith("m")) { mult = 1_000_000; t = t.substring(0, t.length() - 1); }
+			else if (t.endsWith("b")) { mult = 1_000_000_000; t = t.substring(0, t.length() - 1); }
+			t = t.replace(',', '.');
+			// Tausenderpunkte entfernen, falls danach 3 Ziffern stehen (z.B. "40.000" -> "40000")
+			java.util.regex.Matcher tm = java.util.regex.Pattern.compile("(\\d)\\.(\\d{3})(?!\\d)").matcher(t);
+			StringBuffer sb = new StringBuffer();
+			while (tm.find()) tm.appendReplacement(sb, "$1$2");
+			tm.appendTail(sb);
+			return Double.parseDouble(sb.toString()) * mult;
+		} catch (Exception e) {
+			return -1;
+		}
+	}
 	/** Regex: Nachricht, wenn keine weiteren Auktionen moeglich sind (nur waehrend eines Verkaufs beachtet). */
 	public String fullPattern = DEF_FULL;
 	/** Regex: Nachricht, wenn der Server "zu schnell" meldet (nur waehrend eines Verkaufs beachtet). */
@@ -95,11 +169,15 @@ public final class AhFillConfig {
 				AhFillConfig c = GSON.fromJson(Files.readString(FILE), AhFillConfig.class);
 				if (c != null) {
 					if (c.configVersion < CURRENT_VERSION) {
-						// Alte, zu weit gefasste Muster ersetzen (sie loesten "18/18" von selbst aus)
-						c.soldPattern = DEF_SOLD;
-						c.fullPattern = DEF_FULL;
-						c.throttlePattern = DEF_THROTTLE;
-						c.probeSeconds = 60;
+						// v3: "You earned ..." als Verkaufs-Meldung ergänzen (nur wenn noch das alte Muster aktiv ist)
+						if (c.soldPattern == null || c.soldPattern.equals("(?i)(bought your|purchased your|has been sold|was sold|wurde verkauft)")) {
+							c.soldPattern = DEF_SOLD;
+						}
+						if (c.configVersion < 2) {
+							c.fullPattern = DEF_FULL;
+							c.throttlePattern = DEF_THROTTLE;
+							c.probeSeconds = 60;
+						}
 						c.configVersion = CURRENT_VERSION;
 						c.save();
 					}

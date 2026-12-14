@@ -13,10 +13,13 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.ItemLore;
+import net.minecraft.world.phys.AABB;
 
 import java.util.ArrayDeque;
 import java.util.Locale;
@@ -45,6 +48,9 @@ public final class AhFiller {
 		Items.LIME_CONCRETE, Items.GREEN_CONCRETE, Items.LIME_WOOL, Items.GREEN_WOOL);
 	private static final Pattern WORD_OFF = Pattern.compile("\\b(disabled|off|deaktiviert|inaktiv|aus|false)\\b");
 	private static final Pattern WORD_ON = Pattern.compile("\\b(enabled|on|aktiviert|aktiv|true)\\b");
+	/** "You earned $40k from the auction" / "You earned 40,000 from selling ..." erkennen. */
+	private static final Pattern EARNED = Pattern.compile("(?i)(you (earned|received|got)|verdient|erhalten).{0,60}(auction|listing|ah|sell|verkauf)");
+	private static final Pattern COUNT_WORDS = Pattern.compile("(?i)(x\\s*(\\d+)|(\\d+)\\s*(x\\b|items?|auctions?|listings?|stück|auktionen))");
 
 	private final AhFillConfig cfg;
 	private final ArrayDeque<Runnable> steps = new ArrayDeque<>();
@@ -73,6 +79,9 @@ public final class AhFiller {
 	private boolean syncBroken;
 	/** Ergebnis des /settings-Checks: true = Bestätigungsfenster erscheint, null = unbekannt. */
 	private Boolean confirmExpected;
+	/** Tick der letzten Verkaufs-Erkennung (gegen Doppelzählung derselben Meldung). */
+	private long lastSoldTick;
+	private String lastSoldText = "";
 	private String info = "";
 	private String lastMsg = "";
 	private String lastCommand = "";
@@ -106,7 +115,10 @@ public final class AhFiller {
 				default -> "Zähle im AH-Menü";
 			};
 		}
-		if (!enabled && !prepareOnly) return "Aus";
+		if (!enabled && !prepareOnly) {
+			if (cfg.monitorWhenOff) return "Aus (AH wird überwacht: " + listed + "/" + cfg.maxListings + ")";
+			return "Aus";
+		}
 		Minecraft mc = Minecraft.getInstance();
 		if (phase != Phase.WAIT_SELL && !canAct(mc)) return "Pausiert (Menü offen)";
 		return switch (phase) {
@@ -230,6 +242,30 @@ public final class AhFiller {
 		wait = 40;
 	}
 
+	/** Vollständiger Reset: setzt den Bot auf den Anfangszustand zurück (wie nach Start). */
+	public void reset() {
+		stop("Zurückgesetzt");
+		listed = 0;
+		failures = 0;
+		idleTicks = 0;
+		statusTicks = 0;
+		stuckTicks = 0;
+		confirmExpected = null;
+		syncBroken = false;
+		syncFails = 0;
+		info = "";
+		lastMsg = "";
+		lastCommand = "";
+		waitingForItems = false;
+		probing = false;
+		confirmClicked = false;
+		menuDumped = false;
+		taskQueue.clear();
+		task = Task.NONE;
+		phase = Phase.IDLE;
+		wait = 10;
+	}
+
 	// ------------------------------------------------------------------ Start / Stop
 
 	public void toggle(Minecraft mc) {
@@ -259,7 +295,8 @@ public final class AhFiller {
 			queueTask(Task.SYNC);
 		}
 		say("AN: " + (cfg.stackMode ? "ganzer Stack" : cfg.amount + " Stück") + ", Item " + cfg.itemId
-			+ ", Preis " + cfg.price + ", Ziel " + cfg.maxListings + " Auktionen, Hotbar-Slot " + (hotbarIndex() + 1));
+			+ ", Preis " + cfg.price + ", Ziel " + cfg.maxListings + " Auktionen, Hotbar-Slot " + (hotbarIndex() + 1)
+			+ (cfg.monitorWhenOff ? " (AH-Monitor bleibt auch bei AUS an)" : ""));
 	}
 
 	public void stop(String reason) {
@@ -270,6 +307,9 @@ public final class AhFiller {
 		phase = Phase.IDLE;
 		probing = false;
 		if (reason != null && (was || !reason.equals("AUS"))) say(reason);
+		if (was && cfg.monitorWhenOff) {
+			say("Bot AUS – AH wird weiter überwacht (Verkäufe zählen runter). Zum Abstellen: Monitor in den Einstellungen abschalten.");
+		}
 	}
 
 	// ------------------------------------------------------------------ Tick
@@ -303,8 +343,14 @@ public final class AhFiller {
 
 		if (wait > 0) {
 			wait--;
-			return;
 		}
+
+		// Boden-Items aufheben (auch wenn der Verkaufs-Bot aus ist, wenn aktiviert)
+		if (cfg.pickupGroundItems && task == Task.NONE && (enabled || cfg.monitorWhenOff)) {
+			tryPickupGround(mc, p);
+		}
+
+		if (wait > 0) return;
 
 		// Menü-Aufgaben haben Vorrang
 		if (task == Task.NONE && !taskQueue.isEmpty() && canAct(mc) && phase == Phase.IDLE) {
@@ -426,13 +472,13 @@ public final class AhFiller {
 			return;
 		}
 		if (!(mc.screen instanceof AbstractContainerScreen<?> acs)) {
-			if (taskTicks > 80) syncFail("AH-Menü ging nicht auf");
+			if (taskTicks > 120) syncFail("AH-Menü ging nicht auf (Timeout)");
 			return;
 		}
 		AbstractContainerMenu menu = acs.getMenu();
 
 		if (taskStep == 1) {
-			if (taskTicks < 8) return;
+			if (taskTicks < 10) return; // Mehr Zeit für Menü-Aufbau
 			int idx = findYourItems(menu);
 			if (idx < 0) {
 				dumpMenu(menu, "Button 'Your Items' nicht gefunden. Das AH-Menü enthält:");
@@ -451,16 +497,20 @@ public final class AhFiller {
 		// Schritt 2: warten, bis das "Your Items"-Menü da ist, dann zählen
 		boolean changed = menu.containerId != taskContainerId || sig(menu) != taskSig;
 		if (!changed) {
-			if (taskTicks > 50) syncFail("Menü hat sich nach dem Klick nicht geändert");
+			if (taskTicks > 80) syncFail("Menü hat sich nach dem Klick nicht geändert (Timeout)");
 			return;
 		}
-		if (taskTicks < 8) return;
+		if (taskTicks < 10) return; // Mehr Zeit für Inhaltsladung
 
 		int n = guiSlotCount(menu);
 		int gray = 0;
 		for (int i = 0; i < n; i++) {
 			ItemStack st = menu.getSlot(i).getItem();
 			if (!st.isEmpty() && BuiltInRegistries.ITEM.getKey(st.getItem()).toString().equals(cfg.freeSlotItem)) gray++;
+		}
+
+		if (cfg.debug) {
+			say("Debug: " + gray + " graue Scheiben gefunden, maxListings=" + cfg.maxListings + ", grayDecor=" + cfg.grayDecor);
 		}
 
 		if (task == Task.CALIBRATE) {
@@ -612,12 +662,59 @@ public final class AhFiller {
 	}
 
 	private void noItems() {
+		// Erst schauen, ob passende Items auf dem Boden liegen und aufgehoben werden können
+		Minecraft mc = Minecraft.getInstance();
+		if (cfg.pickupGroundItems && mc.player != null && tryPickupGround(mc, mc.player)) {
+			waitingForItems = false;
+			wait = Math.max(wait, 20);
+			return;
+		}
 		if (cfg.stopWhenEmpty) {
 			stop("Keine passenden Items mehr im Inventar. Der Bot ist ausgeschaltet.");
 		} else {
 			waitingForItems = true;
 			wait = 100; // in 5 Sekunden nochmal nachsehen
 		}
+	}
+
+	/**
+	 * Hebt passende Boden-Items auf. Sie landen normal im Inventar (Vanilla-Auto-Pickup beim Darüberlaufen
+	 * bzw. per Rechtsklick/Befehl). Der Verkaufs-Slot wird NICHT direkt befüllt – das macht erst buildFill()
+	 * aus dem Inventar heraus, sobald das Item im Inventar liegt.
+	 * Gibt true zurück, wenn ein passendes Item in Reichweite gefunden (und ggf. angeklickt) wurde.
+	 */
+	private boolean tryPickupGround(Minecraft mc, LocalPlayer p) {
+		if (p == null || mc.gameMode == null) return false;
+		double range = cfg.pickupRange <= 0 ? 4.5 : cfg.pickupRange;
+		// Vanilla-Pickup erfordert Nähe: Spieler muss nah dran sein. Wir klicken nur an, was er fast erreicht.
+		AABB box = p.getBoundingBox().expand(range, range, range);
+		ItemEntity nearest = null;
+		double nearestDist = Double.MAX_VALUE;
+		for (ItemEntity e : p.level().getEntitiesOfClass(ItemEntity.class, box)) {
+			if (e.isRemoved() || !e.isAlive()) continue;
+			if (!matches(e.getItem())) continue;
+			double d = e.distanceToSqr(p);
+			if (d < nearestDist) {
+				nearestDist = d;
+				nearest = e;
+			}
+		}
+		if (nearest == null) return false;
+		// Schon (fast) aufgesammelt oder im Inventar angekommen? Dann nichts klicken.
+		if (nearestDist <= 4.0) {
+			// Nah dran: Vanilla sammelt beim Darüberlaufen selbst ein. Nur Debug-Hinweis.
+			if (cfg.debug) say("Passendes Item am Boden in Reichweite (" + nearest.getItem().getCount() + "x) – wird ins Inventar aufgenommen.");
+			return true;
+		}
+		// Weiter weg: Rechtsklick-Interaction versuchen (manche Server erlauben Anklicken).
+		// Schlägt das fehl, läuft der Spieler einfach hin und Vanilla hebt auf.
+		try {
+			InteractionResult r = mc.gameMode.useItemOn(p, InteractionHand.MAIN_HAND, nearest.getOnPos());
+			if (cfg.debug && r != null) say("Boden-Item angeklickt (Reichweite): " + r);
+		} catch (Throwable ignored) {
+			// Kein Anklicken möglich – Spieler muss selbst hinlaufen.
+		}
+		return true;
 	}
 
 	/** Teilt dem Server mit, dass das Spieler-Inventar zu ist (so, wie es der echte Client beim Schließen tut). */
@@ -760,9 +857,11 @@ public final class AhFiller {
 	}
 
 	private void handleMessage(String text) {
-		if (!enabled && task == Task.NONE) return;
+		// AH-Überwachung läuft auch bei AUS weiter (cfg.monitorWhenOff), sonst nur wenn Bot/Task aktiv
+		boolean monitoring = enabled || task != Task.NONE || cfg.monitorWhenOff;
+		if (!monitoring) return;
 		lastMsg = text.length() > 100 ? text.substring(0, 100) + "..." : text;
-		if (cfg.debug) say("msg: " + (text.length() > 160 ? text.substring(0, 160) + "..." : text));
+		if (cfg.debug && (enabled || cfg.monitorWhenOff)) say((enabled ? "msg: " : "AH-Monitor: ") + (text.length() > 160 ? text.substring(0, 160) + "..." : text));
 
 		// "zu schnell"/"voll" zählen nur, solange der Bot gerade selbst verkauft - sonst lösen
 		// zufällige Chat-Nachrichten falsche Zustände aus.
@@ -778,12 +877,56 @@ public final class AhFiller {
 			if (cfg.debug) say("Rate-Limit-Meldung erkannt, Pause.");
 		} else if (phase == Phase.WAIT_SELL && full != null && full.matcher(text).find()) {
 			markFull();
-		} else if (enabled && sold != null && sold.matcher(text).find()) {
-			if (listed > 0) listed--;
+		} else if (sold != null && sold.matcher(text).find()) {
+			// Verkaufte Auktion(en) erkennen - funktioniert auch wenn Menü offen ist
+			// und auch wenn der Bot AUS ist (cfg.monitorWhenOff): Zähler wird entsprechend gesenkt.
+			// Bei "You earned $40k ..." mit Preis $20k sind das 2 verkaufte Auktionen (Betrag / Preis).
+			// Doppelzählung vermeiden: gleiche Meldung innerhalb von 1 Sekunde nur einmal werten.
+			long now = System.currentTimeMillis();
+			if (text.equals(lastSoldText) && now - lastSoldTick < 1000) return;
+			lastSoldText = text;
+			lastSoldTick = now;
+			int n = soldCountFromMessage(text);
+			if (listed > 0) listed = Math.max(0, listed - n);
 			idleTicks = 0;
 			// nach einem Verkauf nicht erst bis zum nächsten Zähl-Intervall warten
 			if (wait > 60) wait = 60;
+			info = "Verkauf erkannt: " + n + " Auktion(en) weg, jetzt " + listed + "/" + cfg.maxListings;
+			if (cfg.debug || !enabled) say(info);
 		}
+	}
+
+	/**
+	 * Ermittelt, wie viele Auktionen eine Verkaufs-Meldung bedeutet.
+	 * 1) Explizite Anzahl im Text ("2 items", "x3", "2 auctions") hat Vorrang.
+	 * 2) Sonst bei "You earned $XX" -> Betrag / cfg.price (gerundet, mind. 1).
+	 * 3) Sonst 1 (klassische "bought your ..."-Meldung).
+	 */
+	private int soldCountFromMessage(String text) {
+		// 1) Explizite Anzahl
+		try {
+			java.util.regex.Matcher cm = COUNT_WORDS.matcher(text);
+			if (cm.find()) {
+				String g = cm.group(2) != null ? cm.group(2) : cm.group(3);
+				if (g != null) {
+					int n = Integer.parseInt(g);
+					if (n > 0 && n <= cfg.maxListings) return n;
+				}
+			}
+		} catch (Exception ignored) { }
+		// 2) Earned-Betrag / Preis
+		boolean earned = EARNED.matcher(text).find();
+		double amount = AhFillConfig.parseAmount(text);
+		double price = AhFillConfig.parsePrice(cfg.price);
+		if (earned && amount > 0 && price > 0) {
+			int n = (int) Math.round(amount / price);
+			if (n < 1) n = 1;
+			if (n > cfg.maxListings) n = cfg.maxListings;
+			if (cfg.debug) say("Earned " + (long) amount + " / Preis " + (long) price + " = " + n + " Verkauf(e)");
+			return n;
+		}
+		// 3) Fallback: 1
+		return 1;
 	}
 
 	// ------------------------------------------------------------------ Hilfen

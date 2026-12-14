@@ -29,6 +29,10 @@ public class AhFillScreen extends Screen {
 	private static final int W = 440;
 	private static final int H = 262;
 	private static final int ROW = 26;
+	// Page 0, 2 and 4 have 7 rows (0-6), others have 6
+	private static final int ROWS_PAGE0 = 7;
+	private static final int ROWS_PAGE2 = 7;
+	private static final int ROWS_PAGE4 = 7;
 	private static final int SIDE = 108;
 	private static final int PAGES = 6;
 	private static final int TAB_H = 22;
@@ -118,7 +122,7 @@ public class AhFillScreen extends Screen {
 	private final List<AbstractWidget> chrome = new ArrayList<>();
 	private final List<Runnable> appliers = new ArrayList<>();
 	private final FlatButton[] nav = new FlatButton[PAGES];
-	private final String[][] labels = new String[PAGES][6];
+	private final String[][] labels = new String[PAGES][7];
 	private final String[] hints = new String[PAGES];
 	private int page = 0;
 	private int x0, y0, contentX, contentW, cx, cw;
@@ -254,7 +258,12 @@ public class AhFillScreen extends Screen {
 		numInput(0, 3, "Menge pro Auktion", cfg.amount, 1, 64, v -> cfg.amount = v);
 		numInput(0, 4, "Max. Auktionen", cfg.maxListings, 1, 100, v -> cfg.maxListings = v);
 		numInput(0, 5, "Hotbar-Slot (1 bis 9)", cfg.hotbarSlot, 1, 9, v -> cfg.hotbarSlot = v);
-		hints[0] = "Die Menge gilt nur, wenn „Ganzer Stack“ aus ist.";
+		btn(0, cx, ry(6), cw, "Bot komplett zurücksetzen", Style.DEFAULT, b -> {
+			if (!apply()) return;
+			filler.reset();
+			setStatus("Bot vollständig zurückgesetzt.", true);
+		});
+		hints[0] = "Die Menge gilt nur, wenn „Ganzer Stack“ aus ist. Reset setzt Zähler, Status & Sync zurück.";
 
 		// ---- 1: Tempo
 		numInput(1, 0, "Abstand /ah sell (ms)", cfg.commandDelayTicks * 50, 1000, 120000, v -> cfg.commandDelayTicks = Math.max(20, v / 50));
@@ -275,7 +284,8 @@ public class AhFillScreen extends Screen {
 		toggle(2, 3, "Stopp ohne Items", cfg.stopWhenEmpty, v -> cfg.stopWhenEmpty = v);
 		numInput(2, 4, "Max. Fehlversuche (0=aus)", cfg.maxFailures, 0, 20, v -> cfg.maxFailures = v);
 		toggle(2, 5, "Status in Actionbar", cfg.showActionBar, v -> cfg.showActionBar = v);
-		hints[2] = "„Nur Meldung“ legt nur nach, wenn der Server einen Verkauf meldet.";
+		toggle(2, 6, "AH überwachen wenn AUS", cfg.monitorWhenOff, v -> { cfg.monitorWhenOff = v; if (!v) filler.stop(null); });
+		hints[2] = "„Nur Meldung“ legt nur nach, wenn der Server einen Verkauf meldet. AH-Monitor zählt Verkäufe auch bei AUS herunter (z. B. „You earned 40k“ = 2 × 20k).";
 
 		// ---- 3: Server
 		btn(3, contentX, ry(0), contentW, "DonutSMP-Einstellungen prüfen (/settings)", Style.DEFAULT, b -> {
@@ -313,7 +323,12 @@ public class AhFillScreen extends Screen {
 			filler.testSell();
 			onClose();
 		});
-		hints[4] = "Klappt das Verkaufen erst nach einem Rejoin: beide ersten Optionen AN lassen.";
+		btn(4, contentX, ry(6), contentW, "Bot komplett zurücksetzen (Zähler, Status, Sync)", Style.DEFAULT, b -> {
+			if (!apply()) return;
+			filler.reset();
+			setStatus("Bot vollständig zurückgesetzt.", true);
+		});
+		hints[4] = "Klappt das Verkaufen erst nach einem Rejoin: beide ersten Optionen AN lassen. Reset setzt Zähler & Sync zurück.";
 
 		// ---- 5: Muster
 		label(5, 0, "Verkauft");
@@ -331,7 +346,8 @@ public class AhFillScreen extends Screen {
 			throttle.setValue(AhFillConfig.DEF_THROTTLE);
 			setStatus("Standardmuster eingesetzt. Zum Übernehmen noch speichern.", true);
 		});
-		hints[5] = "Mit Debug (Reiter Kompatibel) siehst du die Servernachrichten und passt die Muster an.";
+		toggle(5, 4, "Boden-Items aufheben", cfg.pickupGroundItems, v -> cfg.pickupGroundItems = v);
+		hints[5] = "Mit Debug siehst du alle Servernachrichten. „You earned 40k“ bei 20k Preis = 2 Verkäufe. Boden-Items gehen ins Inventar, dann Weiterverkauf.";
 
 		// ---- Fuß (immer sichtbar)
 		int fy = y0 + H - 32;
@@ -481,7 +497,8 @@ public class AhFillScreen extends Screen {
 		}
 
 		// Zeilenhintergründe
-		for (int r = 0; r < 6; r++) {
+		int rows = (page == 0) ? ROWS_PAGE0 : (page == 2 ? ROWS_PAGE2 : (page == 4 ? ROWS_PAGE4 : 6));
+		for (int r = 0; r < rows; r++) {
 			g.fill(contentX - 4, ry(r) - 3, x0 + W - 10, ry(r) + 23, ROW_BG);
 		}
 
@@ -493,7 +510,8 @@ public class AhFillScreen extends Screen {
 		}
 
 		// Beschriftungen der aktuellen Seite
-		for (int r = 0; r < 6; r++) {
+		int labelRows = (page == 0) ? ROWS_PAGE0 : (page == 2 ? ROWS_PAGE2 : (page == 4 ? ROWS_PAGE4 : 6));
+		for (int r = 0; r < labelRows; r++) {
 			String text = labels[page][r];
 			if (page == 0 && r == 0) {
 				String shortId = itemId.startsWith("minecraft:") ? itemId.substring(10) : itemId;

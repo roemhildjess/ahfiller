@@ -74,6 +74,12 @@ public final class AhFillCommands {
 			f.prepare();
 			return 1;
 		})));
+
+		root.then(lit("reset").executes(safe("reset", c -> {
+			f.reset();
+			msg(c, "Bot vollständig zurückgesetzt (Zähler, Status, Sync, Einstellungen).");
+			return 1;
+		})));
 		root.then(intNode("slot", 1, 9, v -> cfg.hotbarSlot = v, "Hotbar-Slot"));
 		root.then(intNode("amount", 1, 64, v -> cfg.amount = v, "Menge pro Auktion"));
 		root.then(intNode("maxfails", 0, 20, v -> cfg.maxFailures = v, "Max. Fehlversuche in Folge (0 = nie ausschalten)"));
@@ -219,7 +225,19 @@ public final class AhFillCommands {
 		root.then(lit("debug").executes(safe("debug", c -> {
 			cfg.debug = !cfg.debug;
 			cfg.save();
-			msg(c, "Debug: " + (cfg.debug ? "AN (zeigt Servernachrichten, solange der Bot läuft)" : "AUS"));
+			msg(c, "Debug: " + (cfg.debug ? "AN (zeigt Servernachrichten, Bot + AH-Monitor)" : "AUS"));
+			return 1;
+		})));
+		root.then(lit("monitor").executes(safe("monitor", c -> {
+			cfg.monitorWhenOff = !cfg.monitorWhenOff;
+			cfg.save();
+			msg(c, "AH überwachen wenn Bot AUS: " + (cfg.monitorWhenOff ? "AN (Verkäufe zählen runter, auch „You earned …“)" : "AUS"));
+			return 1;
+		})));
+		root.then(lit("pickup").executes(safe("pickup", c -> {
+			cfg.pickupGroundItems = !cfg.pickupGroundItems;
+			cfg.save();
+			msg(c, "Boden-Items ins Inventar aufheben: " + (cfg.pickupGroundItems ? "AN (dann weiterverkaufen)" : "AUS"));
 			return 1;
 		})));
 		root.then(lit("donutonly").executes(safe("donutonly", c -> {
@@ -303,7 +321,7 @@ public final class AhFillCommands {
 		msg(c, "Weitere: prepare, slot, amount, refill, maxfails, closeinv, swing, stopwhenempty, actionbar, syncstart, settingsstart");
 		msg(c, "Befehle: gui, toggle, testsell, sync, calibrate, checksettings, confirm, usesync, youritemsslot,");
 		msg(c, "price, item [id], mode <einzeln|stack>, max, delay <ms>, stepdelay <Ticks>, jitter, penalty,");
-		msg(c, "probe, count, confirmslot, pattern <sold|full|throttle>, debug, donutonly");
+		msg(c, "probe, count, confirmslot, pattern <sold|full|throttle>, debug, donutonly, reset, monitor, pickup");
 		return 1;
 	}
 }
