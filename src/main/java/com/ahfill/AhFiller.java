@@ -13,7 +13,6 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
-import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -686,8 +685,8 @@ public final class AhFiller {
 	private boolean tryPickupGround(Minecraft mc, LocalPlayer p) {
 		if (p == null || mc.gameMode == null) return false;
 		double range = cfg.pickupRange <= 0 ? 4.5 : cfg.pickupRange;
-		// Vanilla-Pickup erfordert Nähe: Spieler muss nah dran sein. Wir klicken nur an, was er fast erreicht.
-		AABB box = p.getBoundingBox().expand(range, range, range);
+		// Vanilla-Pickup erfordert Nähe: Spieler muss nah dran sein. Wir melden nur, was in Reichweite liegt.
+		AABB box = p.getBoundingBox().inflate(range);
 		ItemEntity nearest = null;
 		double nearestDist = Double.MAX_VALUE;
 		for (ItemEntity e : p.level().getEntitiesOfClass(ItemEntity.class, box)) {
@@ -700,20 +699,15 @@ public final class AhFiller {
 			}
 		}
 		if (nearest == null) return false;
-		// Schon (fast) aufgesammelt oder im Inventar angekommen? Dann nichts klicken.
+		// Nah dran sammelt Vanilla beim Darüberlaufen selbst ins Inventar ein (nicht in den Verkaufs-Slot).
 		if (nearestDist <= 4.0) {
-			// Nah dran: Vanilla sammelt beim Darüberlaufen selbst ein. Nur Debug-Hinweis.
 			if (cfg.debug) say("Passendes Item am Boden in Reichweite (" + nearest.getItem().getCount() + "x) – wird ins Inventar aufgenommen.");
 			return true;
 		}
-		// Weiter weg: Rechtsklick-Interaction versuchen (manche Server erlauben Anklicken).
-		// Schlägt das fehl, läuft der Spieler einfach hin und Vanilla hebt auf.
-		try {
-			InteractionResult r = mc.gameMode.useItemOn(p, InteractionHand.MAIN_HAND, nearest.getOnPos());
-			if (cfg.debug && r != null) say("Boden-Item angeklickt (Reichweite): " + r);
-		} catch (Throwable ignored) {
-			// Kein Anklicken möglich – Spieler muss selbst hinlaufen.
-		}
+		// Weiter weg: Anklicken gibt es clientseitig nicht zuverlässig – Spieler muss hinlaufen,
+		// Vanilla hebt dann automatisch ins Inventar auf, danach verkauft buildFill() von dort weiter.
+		if (cfg.debug) say("Passendes Item am Boden (" + nearest.getItem().getCount() + "x, Abstand "
+			+ String.format(Locale.ROOT, "%.1f", Math.sqrt(nearestDist)) + " Blöcke) – bitte hinlaufen, es geht ins Inventar.");
 		return true;
 	}
 
